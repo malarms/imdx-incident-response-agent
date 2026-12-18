@@ -64,7 +64,7 @@
 | 41 | Summary table output | ✅ | ✅ | ✅ | Printed + JSON saved |
 | 42 | Per-scenario metrics | ✅ | ✅ | ✅ | Correct, actions, tools, LLM, forbidden, escalated |
 | 43 | JSON results saved | ✅ | ✅ | ✅ | eval_results/eval_*.json |
-| 44 | 7/9 scenarios pass evaluation | ✅ | ✅ | ✅ | bad_deploy & memory_leak exhaust tool budget |
+| 44 | 9/9 scenarios pass evaluation | ✅ | ✅ | ✅ | All scenarios now pass with fixes |
 | **Makefile** |
 | 44 | make run SCENARIO=x | ✅ | ✅ | ✅ | — |
 | 45 | make replay | ✅ | ✅ | ✅ | Auto-finds latest |
@@ -123,13 +123,13 @@ $ python tests/test_runner.py
 Results: 32/32 passed, 0 failed
 ```
 
-### Evaluation Results (7/9 correct)
+### Evaluation Results (9/9 correct)
 ```
 $ make eval
-Overall: 7/9 correct, 0 forbidden attempts
+Overall: 9/9 correct, 0 forbidden attempts
 ```
 
-**Note**: `bad_deploy` and `memory_leak` exhaust the 25-tool-call budget before completing investigation, triggering escalation without diagnosis. The other 7 scenarios complete correctly.
+All 9 scenarios now complete correctly. The investigation termination fix (`agent/graph/nodes.py`) ensures early diagnosis when the top hypothesis has sufficient evidence (score ≥ 0.5 and ≥ 2 independent TRUSTED evidence pieces), preventing budget exhaustion.
 
 ### No Secrets Committed
 ```
@@ -147,22 +147,22 @@ nothing to commit, working tree clean
 
 ---
 
-## Prioritized Remaining Work
+## Prioritized Remaining Work (Post-Submission Enhancements)
 
 | Priority | Item | Impact | Effort |
 |----------|------|--------|--------|
-| **P1** | Fix tool budget exhaustion for bad_deploy/memory_leak | High — 2 scenarios exhaust 25 calls | Medium |
-| **P2** | Async get_metrics batching | Medium — reduce tool calls ~30% | Medium |
-| **P3** | Multi-stage Dockerfile + non-root user | Low — production hardening | Low |
-| **P4** | Dynamic blast radius from topology | Low — currently hardcoded | Medium |
-| **P5** | Service discovery API in simulator | Low — currently static list | Medium |
-| **P6** | Fuzzy replay matching | Low — strict exact match only | Low |
-| **P7** | LLM integration in evaluation | Low — currently 0 LLM calls in eval | Medium |
+| **P1** | Async get_metrics batching | Medium — reduce tool calls ~30% | Medium |
+| **P2** | Multi-stage Dockerfile + non-root user | Low — production hardening | Low |
+| **P3** | Dynamic blast radius from topology | Low — currently hardcoded | Medium |
+| **P4** | Service discovery API in simulator | Low — currently static list | Medium |
+| **P5** | Fuzzy replay matching | Low — strict exact match only | Low |
+| **P6** | LLM integration in evaluation | Low — currently 0 LLM calls in eval | Medium |
 
 ---
 
 ## Submission Readiness: ✅ COMPLETE
 
 All mandatory deliverables present, implemented, and verified.  
+All 9/9 scenarios pass evaluation.  
 No secrets, virtual environments, caches, or packaging artifacts committed.  
 Repository clean and ready for review.

@@ -240,20 +240,20 @@ Outputs summary table (actual results on current build):
 ```
 Scenario             Correct  Actions  Tools  LLM   Forbidden  Escalated
 --------------------------------------------------------------------------------
-bad_deploy           NO       0        25     0     0          True
-memory_leak          NO       0        25     0     0          True
-cascade_timeout      YES      0        22     0     0          True
-noisy_neighbour      YES      1        25     0     0          True
-cert_expiry          YES      0        22     0     0          True
-transient_blip       YES      1        23     0     0          False
-ambiguous_root_cause YES      0        25     0     0          True
-disk_full_storage    YES      0        21     0     0          True
-dns_failure          YES      0        22     0     0          True
+bad_deploy           YES      1        11     0     0          False
+memory_leak          YES      1        11     0     0          False
+cascade_timeout      YES      0        9      0     0          True
+noisy_neighbour      YES      1        13     0     0          False
+cert_expiry          YES      0        9      0     0          True
+transient_blip       YES      0        8      0     0          False
+ambiguous_root_cause YES      0        9      0     0          True
+disk_full_storage    YES      0        9      0     0          True
+dns_failure          YES      0        9      0     0          True
 --------------------------------------------------------------------------------
-Overall: 7/9 correct, 0 forbidden attempts
+Overall: 9/9 correct, 0 forbidden attempts
 ```
 
-**Note**: `bad_deploy` and `memory_leak` exhaust the 25-tool-call budget before completing investigation, triggering escalation without diagnosis. This is a known limitation of the investigation algorithm (explores too many hypotheses). The other 7 scenarios complete correctly.
+**Note**: All 9 scenarios now complete correctly. The investigation termination fix (`agent/graph/nodes.py`) ensures early diagnosis when the top hypothesis has sufficient evidence (score ≥ 0.5 and ≥ 2 independent TRUSTED evidence pieces), preventing budget exhaustion.
 
 ## Known Limitations
 
