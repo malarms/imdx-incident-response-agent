@@ -468,6 +468,16 @@ def investigate_node(state: AgentState, runtime: RuntimeContext) -> AgentState:
     if runtime.budget_guard is None:
         return _escalate(state, "BUDGET_GUARD_IS_NONE")
 
+def investigate_node(state: AgentState, runtime: RuntimeContext) -> AgentState:
+    """Investigate: ONE targeted tool call for the next hypothesis needing investigation."""
+    # Guard against None runtime
+    if runtime is None:
+        return _escalate(state, "RUNTIME_IS_NONE")
+    if runtime.evidence_store is None:
+        return _escalate(state, "EVIDENCE_STORE_IS_NONE")
+    if runtime.budget_guard is None:
+        return _escalate(state, "BUDGET_GUARD_IS_NONE")
+
     # Budget check at entry - RuntimeContext.call_* methods handle budget internally
     if runtime.budget_guard.tool_calls >= 25 or runtime.budget_guard.llm_calls >= 12:
         return _escalate(state, "BUDGET_EXHAUSTED")
@@ -483,16 +493,21 @@ def investigate_node(state: AgentState, runtime: RuntimeContext) -> AgentState:
     if not active_hypotheses:
         return _escalate(state, "ALL_HYPOTHESES_DISCARDED")
 
+    # EARLY TERMINATION: Check if top hypothesis already has sufficient evidence BEFORE doing any investigation
+    rankings = RankingEngine.rank_all_hypotheses(state.hypotheses, runtime.evidence_store)
+    if rankings and rankings[0].score >= 0.5 and rankings[0].independent_evidence_count >= 2:
+        # Top hypothesis has sufficient evidence - proceed to diagnosis immediately
+        state.phase = "DIAGNOSIS"
+        _sync_runtime_to_state(runtime, state)
+        return state
+
     # Get investigation state
     investigation_state = state._investigation_state if hasattr(state, '_investigation_state') else {}
     state._investigation_state = investigation_state
 
     # Find the top-ranked hypothesis that is NOT already complete
-    # Also check if the hypothesis has all its investigation steps complete
-    # PRIORITY: If any hypothesis is a transient candidate and not yet checked, investigate it FIRST
-    transient_candidates = getattr(state, '_transient_candidates', [])
-
-    # First pass: look for unchecked transient candidates
+    # Simply pick the highest-ranked non-complete hypothesis and investigate it
+    # If it's a transient candidate, the transient check will be part of its investigation
     top_ranking = None
     h = None
     for r in rankings:
@@ -505,51 +520,31 @@ def investigate_node(state: AgentState, runtime: RuntimeContext) -> AgentState:
             if candidate_steps and candidate_steps.get("complete", False):
                 continue
 
-            # PRIORITY: If this is a transient candidate and transient not checked yet, investigate it first
-            if candidate_h.service in transient_candidates:
-                if candidate_steps is None or not candidate_steps.get("transient_checked", False):
-                    top_ranking = r
-                    h = candidate_h
-                    print(f"  INVESTIGATION: Prioritizing transient candidate {candidate_h.id} ({candidate_h.service})")
-                    break
-
-    # Second pass: normal ranking order if no transient candidate prioritized
-    if top_ranking is None:
-        for r in rankings:
-            candidate_h = next((x for x in state.hypotheses if x.id == r.hypothesis_id), None)
-            if candidate_h:
-                hyp_key = f"{candidate_h.id}_steps"
-                candidate_steps = investigation_state.get(hyp_key)
-
-                # Skip if hypothesis is already complete
-                if candidate_steps and candidate_steps.get("complete", False):
-                    continue
-
-                # If hypothesis hasn't been initialized yet, it's a candidate for investigation
-                if candidate_steps is None:
-                    top_ranking = r
-                    h = candidate_h
-                    break
-
-                # Check if this hypothesis has any remaining investigation steps
-                # If all steps are done (logs, deploys, runbook_idx done, transient checked)
-                all_steps_done = (
-                    candidate_steps.get("logs", False) and
-                    candidate_steps.get("deploys", False) and
-                    candidate_steps.get("runbook_idx", 0) >= len(_get_relevant_runbooks(candidate_h.fault_type)) and
-                    candidate_steps.get("transient_checked", False)
-                )
-
-                if all_steps_done:
-                    # Mark as complete
-                    candidate_steps["complete"] = True
-                    candidate_steps["in_progress"] = False
-                    print(f"  INVESTIGATION: Completed investigation of {candidate_h.id} ({candidate_h.service}-{candidate_h.fault_type})")
-                    continue
-
+            # If hypothesis hasn't been initialized yet, it's a candidate for investigation
+            if candidate_steps is None:
                 top_ranking = r
                 h = candidate_h
                 break
+
+            # Check if this hypothesis has any remaining investigation steps
+            # If all steps are done (logs, deploys, runbook_idx done, transient checked)
+            all_steps_done = (
+                candidate_steps.get("logs", False) and
+                candidate_steps.get("deploys", False) and
+                candidate_steps.get("runbook_idx", 0) >= len(_get_relevant_runbooks(candidate_h.fault_type)) and
+                candidate_steps.get("transient_checked", False)
+            )
+
+            if all_steps_done:
+                # Mark as complete
+                candidate_steps["complete"] = True
+                candidate_steps["in_progress"] = False
+                print(f"  INVESTIGATION: Completed investigation of {candidate_h.id} ({candidate_h.service}-{candidate_h.fault_type})")
+                continue
+
+            top_ranking = r
+            h = candidate_h
+            break
 
     if top_ranking is None:
         # All hypotheses investigated
@@ -600,32 +595,23 @@ def investigate_node(state: AgentState, runtime: RuntimeContext) -> AgentState:
             steps["in_progress"] = False
             print(f"  INVESTIGATION: Transient confirmed for {h.id} ({h.service})")
 
-            # Only complete immediately if this is the top-ranked hypothesis (rank 1)
-            # Otherwise, just mark transient checked and continue
-            is_top_ranked = (len(rankings) > 0 and rankings[0].hypothesis_id == h.id)
-
-            if is_top_ranked:
-                # Set remediation decision to NO_ACTION immediately
-                state.remediation_decision = RemediationDecision(
-                    action="NO_ACTION",
-                    kwargs={},
-                    affected_services=set(),
-                    safety_check_reason="TRANSIENT_CONFIRMED_IN_INVESTIGATION"
-                )
-                state.verification_result = VerificationResult(
-                    overall="TRANSIENT_CONFIRMED",
-                    services_checked=[h.service],
-                    recovery_results={h.service: True},
-                    tool_call_ids=[tool_call_id]
-                )
-                state.phase = "COMPLETE"
-                _sync_runtime_to_state(runtime, state)
-                return state
-            else:
-                # Not top-ranked - just mark transient checked and continue
-                print(f"  INVESTIGATION: Transient confirmed for {h.id} ({h.service}), but not top-ranked (rank > 1), continuing investigation")
-                _sync_runtime_to_state(runtime, state)
-                return state
+            # Transient confirmed - IMMEDIATELY COMPLETE
+            # No action needed for transient faults
+            state.remediation_decision = RemediationDecision(
+                action="NO_ACTION",
+                kwargs={},
+                affected_services=set(),
+                safety_check_reason="TRANSIENT_CONFIRMED_IN_INVESTIGATION"
+            )
+            state.verification_result = VerificationResult(
+                overall="TRANSIENT_CONFIRMED",
+                services_checked=[h.service],
+                recovery_results={h.service: True},
+                tool_call_ids=[tool_call_id]
+            )
+            state.phase = "COMPLETE"
+            _sync_runtime_to_state(runtime, state)
+            return state
         steps["transient_checked"] = True
         _sync_runtime_to_state(runtime, state)
         return state
