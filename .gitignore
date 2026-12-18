@@ -1,0 +1,84 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.pytest_cache/
+.coverage
+coverage.xml
+.tox/
+.mypy_cache/
+.pybuild/
+dist/
+build/
+*.egg-info/
+.eggs/
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+Icon
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+
+# IDE/Editors
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.project
+.classpath
+.c9/
+*.launch
+.settings/
+*.sublime-project
+*.sublime-workspace
+
+# Environment and secrets
+.env
+.env.local
+.env.*.local
+*.pem
+*.key
+*.crt
+*.cert
+secrets/
+credentials/
+
+# Logs and outputs
+logs/
+*.log
+eval_output.txt
+eval_results/
+replays/
+reports/
+
+# Docker
+.dockerignore
+
+# Packaging artifacts
+__MACOSX/
+*.tar.gz
+*.zip
+*.whl
+
+# Test artifacts
+*.cover
+htmlcov/
+
+# Temporary files
+*.tmp
+*.temp
+.tmp/
+temp/
