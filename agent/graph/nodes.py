@@ -84,10 +84,11 @@ def _extract_factual_observation(source_tool: str, service: str, data: Any) -> s
 
 
 def _initialize_llm_service(runtime: RuntimeContext) -> LLMService:
-    """Initialize the LLM service with configuration from runtime."""
+    """Initialize the LLM service with configuration from environment."""
     from ..core.runtime import LLMService as LLMServiceCls
-    # Create LLM service - model from config, temperature 0.0 for deterministic investigation
-    return LLMServiceCls(runtime, model="claude-3-5-sonnet-20241022", temperature=0.0)
+    # Create LLM service - configuration loaded from environment variables
+    # LLM_PROVIDER, LLM_MODEL, LLM_API_KEY, LLM_TEMPERATURE, LLM_BASE_URL
+    return LLMServiceCls(runtime)
 
 
 def _create_evidence_from_result(

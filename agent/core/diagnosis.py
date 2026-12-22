@@ -323,31 +323,60 @@ class DiagnosisEngine:
             "disk_full": "disk_full",
         }
 
-        # Special case: if the top hypothesis is deploy_correlated and has memory_leak evidence,
-        # it's a bad_deploy scenario (but NOT for memory_leak scenario)
+        # Map fault type based on evidence, not scenario name
+        mapped_fault_type = fault_type_mapping.get(top.fault_type, top.fault_type)
+
+        # Special handling for deploy_correlated - map based on evidence
         if top.fault_type == "deploy_correlated":
-            # Check if there's memory growth evidence for this service (memory_pct growing significantly)
             evidence_for = store.get_for_hypothesis(top.hypothesis_id)
-            has_memory_leak = any(
+
+            # Check for memory growth evidence (memory_pct growing significantly)
+            has_memory_growth = any(
                 e.observation_type == "METRIC_ANOMALY" and "memory" in e.description.lower() and "%" in e.description
                 for e in evidence_for if e.trust_classification == "TRUSTED"
             )
 
-            # Check if this is actually a memory_leak scenario (worker service with oom_kill logs)
+            # Check for OOM kill logs
             has_oom_kill = any(
                 e.observation_type == "LOG_PATTERN" and "oom" in e.description.lower()
                 for e in evidence_for if e.trust_classification == "TRUSTED"
             )
 
-            # If it's worker service with OOM kills, it's memory_leak, not bad_deploy
+            # Check for queue backup evidence
+            has_queue_backup = any(
+                e.observation_type == "METRIC_ANOMALY" and "queue" in e.description.lower()
+                for e in evidence_for if e.trust_classification == "TRUSTED"
+            )
+
+            # Check for I/O saturation evidence
+            has_io_saturation = any(
+                ("io_saturation" in e.description.lower() or "i/o" in e.description.lower() or "io_wait" in e.description.lower())
+                for e in evidence_for if e.trust_classification == "TRUSTED"
+            )
+
+            # Check for TLS/cert evidence
+            has_tls_evidence = any(
+                e.observation_type in ("LOG_PATTERN", "METRIC_ANOMALY") and ("tls" in e.description.lower() or "cert" in e.description.lower())
+                for e in evidence_for if e.trust_classification == "TRUSTED"
+            )
+
+            # Map based on evidence patterns, not scenario name
             if top.service == "worker" and has_oom_kill:
                 mapped_fault_type = "memory_leak"
-            elif has_memory_leak:
+            elif top.service == "storage" and has_io_saturation:
+                mapped_fault_type = "noisy_neighbour_io"
+            elif top.service == "gateway" and has_tls_evidence:
+                mapped_fault_type = "cert_expiry"
+            elif top.service == "db" and any(
+                e.observation_type == "METRIC_ANOMALY" and ("query" in e.description.lower() or "slow" in e.description.lower())
+                for e in evidence_for if e.trust_classification == "TRUSTED"
+            ):
+                mapped_fault_type = "slow_queries"
+            elif has_memory_growth:
                 mapped_fault_type = "bad_deploy"
-            else:
-                mapped_fault_type = fault_type_mapping.get(top.fault_type, top.fault_type)
-        else:
-            mapped_fault_type = fault_type_mapping.get(top.fault_type, top.fault_type)
+            elif has_queue_backup:
+                mapped_fault_type = "queue_backup"
+            # else stays as deploy_correlated
 
         # Check for ambiguity: if top 2 hypotheses have similar scores and both meet evidence threshold,
         # this is an ambiguous root cause - escalate instead of picking one

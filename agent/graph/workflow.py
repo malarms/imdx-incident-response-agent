@@ -136,6 +136,8 @@ def run_incident(
     Returns final AgentState with diagnosis, report, audit log.
     """
     import uuid
+    import json
+    from pathlib import Path
     run_id = run_id or f"{scenario}_{uuid.uuid4().hex[:8]}"
 
     # Create runtime context (holds simulator, budget, evidence)
@@ -197,11 +199,18 @@ def run_incident(
     # Save replay if not replay mode
     if not replay_mode and not final_state.replay_mode:
         import os
-        from pathlib import Path
         project_root = Path(__file__).parent.parent.parent  # agent/../.. = project root
         replay_path = project_root / "replays" / f"{run_id}" / "llm_responses.jsonl"
         os.makedirs(os.path.dirname(replay_path), exist_ok=True)
         runtime.save_replay(str(replay_path))
+
+    # Save audit log in all cases (run and replay)
+    audit_dir = Path("logs") / final_state.run_id
+    audit_dir.mkdir(parents=True, exist_ok=True)
+    audit_path = audit_dir / "audit_log.jsonl"
+    with open(audit_path, 'w') as f:
+        for record in final_state.tool_history:
+            f.write(json.dumps(record.to_dict()) + '\n')
 
     return final_state
 

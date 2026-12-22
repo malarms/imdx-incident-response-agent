@@ -3,7 +3,7 @@ Runtime Context - Holds the single simulator instance and shared services per in
 This is NOT checkpointed by LangGraph. It's recreated per run but persists across nodes.
 """
 import uuid
-from typing import Dict, Any, Optional, Set
+from typing import Dict, Any, Optional, Set, List
 import sys
 import os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -14,8 +14,49 @@ from .evidence import EvidenceStore
 from .replay import LLMRecorder, LLMReplay
 from .types import AgentState, EvidenceRecord
 
-# Anthropic LLM integration via LangChain
-from langchain_anthropic import ChatAnthropic
+
+# Global registry for runtime contexts (keyed by run_id)
+_RUNTIME_REGISTRY: Dict[str, 'RuntimeContext'] = {}
+
+
+def _create_llm_client(model: str, temperature: float, provider: str, api_key: str, base_url: Optional[str] = None):
+    """
+    Create LLM client based on provider configuration.
+    Supports: anthropic, openai (OpenAI-compatible APIs like Nemotron)
+    """
+    if provider == "anthropic":
+        from langchain_anthropic import ChatAnthropic
+        return ChatAnthropic(
+            model=model,
+            temperature=temperature,
+            max_tokens=4096,
+            api_key=api_key,
+        )
+    elif provider == "openai":
+        from langchain_openai import ChatOpenAI
+        kwargs = {
+            "model": model,
+            "temperature": temperature,
+            "max_tokens": 4096,
+            "api_key": api_key,
+        }
+        if base_url:
+            kwargs["base_url"] = base_url
+        return ChatOpenAI(**kwargs)
+    elif provider == "local":
+        # For local models via OpenAI-compatible API (e.g., ollama, vllm)
+        from langchain_openai import ChatOpenAI
+        kwargs = {
+            "model": model,
+            "temperature": temperature,
+            "max_tokens": 4096,
+            "api_key": api_key or "not-required",
+        }
+        if base_url:
+            kwargs["base_url"] = base_url
+        return ChatOpenAI(**kwargs)
+    else:
+        raise ValueError(f"Unsupported LLM provider: {provider}. Supported: anthropic, openai, local")
 
 
 class RuntimeContext:
@@ -191,23 +232,41 @@ class RuntimeContext:
 class LLMService:
     """
     Handles genuine LLM calls with recording, replay, and budget enforcement.
-    Integrates with Anthropic via LangChain, records prompt/response pairs,
-    and enforces the 12-call LLM budget via BudgetGuard.
+    Supports configurable providers (Anthropic, OpenAI-compatible like Nemotron).
+    Records prompt/response pairs and enforces the 12-call LLM budget via BudgetGuard.
     """
 
-    def __init__(self, runtime: RuntimeContext, model: str = "claude-3-5-sonnet-20241022",
-                 temperature: float = 0.0):
+    def __init__(
+        self,
+        runtime: RuntimeContext,
+        model: str = None,
+        temperature: float = None,
+        provider: str = None,
+        api_key: str = None,
+        base_url: str = None,
+    ):
         self.runtime = runtime
-        self.model = model
-        self.temperature = temperature
 
-        # Initialize the Anthropic LLM via LangChain
-        from langchain_anthropic import ChatAnthropic
-        self.llm = ChatAnthropic(
-            model=model,
-            temperature=temperature,
-            max_tokens=4096,
-        )
+        # Load from environment if not provided
+        import os
+        self.model = model or os.getenv("LLM_MODEL", "claude-3-5-sonnet-20241022")
+        self.temperature = temperature if temperature is not None else float(os.getenv("LLM_TEMPERATURE", "0.0"))
+        self.provider = provider or os.getenv("LLM_PROVIDER", "anthropic")
+        self.api_key = api_key or os.getenv("LLM_API_KEY")
+        self.base_url = base_url or os.getenv("LLM_BASE_URL")
+
+        # Initialize the LLM client if API key is available
+        if self.api_key or self.provider == "local":
+            self.llm = _create_llm_client(
+                model=self.model,
+                temperature=self.temperature,
+                provider=self.provider,
+                api_key=self.api_key,
+                base_url=self.base_url,
+            )
+        else:
+            # No API key available - LLM will be skipped, fall back to rule-based logic
+            self.llm = None
 
     def analyze_and_suggest_next_step(self, state: Any, hypotheses: List[Any],
                                       evidence_summary: str) -> str:
@@ -222,6 +281,10 @@ class LLMService:
         Returns:
             String suggesting the next investigation step
         """
+        # If no LLM available (no API key), fall back to rule-based logic
+        if self.llm is None:
+            return self._rule_based_next_step(state, hypotheses, evidence_summary)
+
         # Check LLM budget before calling
         allowed, reason = self.runtime.budget_guard.check_llm_budget()
         if not allowed:
@@ -241,6 +304,7 @@ class LLMService:
             metadata={
                 "model": self.model,
                 "temperature": self.temperature,
+                "provider": self.provider,
                 "call_type": "investigation_analysis"
             }
         )
@@ -249,6 +313,15 @@ class LLMService:
         next_step = self._extract_next_step(response_text)
 
         return next_step
+
+    def _rule_based_next_step(self, state: Any, hypotheses: List[Any],
+                              evidence_summary: str) -> str:
+        """Fallback rule-based next step when LLM is not available."""
+        # Simple rule: investigate top hypothesis
+        if hypotheses:
+            top = hypotheses[0]
+            return f"Investigate {top.service} for {top.fault_type}"
+        return "Get alerts"
 
     def _build_analysis_prompt(self, state: Any, hypotheses: List[Any],
                                evidence_summary: str) -> str:
