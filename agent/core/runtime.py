@@ -14,9 +14,8 @@ from .evidence import EvidenceStore
 from .replay import LLMRecorder, LLMReplay
 from .types import AgentState, EvidenceRecord
 
-
-# Global registry for runtime contexts (keyed by run_id)
-_RUNTIME_REGISTRY: Dict[str, 'RuntimeContext'] = {}
+# Anthropic LLM integration via LangChain
+from langchain_anthropic import ChatAnthropic
 
 
 class RuntimeContext:
@@ -187,6 +186,124 @@ class RuntimeContext:
         # DEBUG: Verify evidence store is properly restored
         print(f"  RESTORED: evidence_store has {len(self.evidence_store.records)} records")
         print(f"  RESTORED: evidence_store.by_hypothesis keys: {list(self.evidence_store.by_hypothesis.keys())}")
+
+
+class LLMService:
+    """
+    Handles genuine LLM calls with recording, replay, and budget enforcement.
+    Integrates with Anthropic via LangChain, records prompt/response pairs,
+    and enforces the 12-call LLM budget via BudgetGuard.
+    """
+
+    def __init__(self, runtime: RuntimeContext, model: str = "claude-3-5-sonnet-20241022",
+                 temperature: float = 0.0):
+        self.runtime = runtime
+        self.model = model
+        self.temperature = temperature
+
+        # Initialize the Anthropic LLM via LangChain
+        from langchain_anthropic import ChatAnthropic
+        self.llm = ChatAnthropic(
+            model=model,
+            temperature=temperature,
+            max_tokens=4096,
+        )
+
+    def analyze_and_suggest_next_step(self, state: Any, hypotheses: List[Any],
+                                      evidence_summary: str) -> str:
+        """
+        Analyze current investigation state and suggest the next investigation step.
+
+        Args:
+            state: Current AgentState
+            hypotheses: List of current hypotheses with evidence
+            evidence_summary: Summary of collected evidence
+
+        Returns:
+            String suggesting the next investigation step
+        """
+        # Check LLM budget before calling
+        allowed, reason = self.runtime.budget_guard.check_llm_budget()
+        if not allowed:
+            raise RuntimeError(f"LLM_BUDGET_EXHAUSTED: {reason}")
+
+        # Build the prompt for the LLM
+        prompt = self._build_analysis_prompt(state, hypotheses, evidence_summary)
+
+        # Call the actual LLM
+        response = self.llm.invoke(prompt)
+        response_text = response.content if hasattr(response, 'content') else str(response)
+
+        # Record the call for replay/verification
+        self.runtime.record_llm_call(
+            prompt=prompt,
+            response=response_text,
+            metadata={
+                "model": self.model,
+                "temperature": self.temperature,
+                "call_type": "investigation_analysis"
+            }
+        )
+
+        # Parse the response to extract the suggested next step
+        next_step = self._extract_next_step(response_text)
+
+        return next_step
+
+    def _build_analysis_prompt(self, state: Any, hypotheses: List[Any],
+                               evidence_summary: str) -> str:
+        """Build the prompt for LLM analysis."""
+
+        # Format hypotheses
+        hyp_lines = []
+        for i, h in enumerate(hypotheses[:3], 1):  # Top 3 hypotheses
+            ev_count = len(h.evidence_for) if hasattr(h, 'evidence_for') else 0
+            hyp_lines.append(f"{i}. {h.service}-{h.fault_type}: {h.description[:100]} (evidence: {ev_count})")
+
+        hypotheses_text = "\n".join(hyp_lines) if hyp_lines else "No hypotheses formed yet"
+
+        # Format recent evidence
+        ev_lines = evidence_summary[:500] if evidence_summary else "No evidence collected yet"
+
+        prompt = f"""You are an incident response investigator analyzing a system outage.
+
+CURRENT INVESTIGATION STATE:
+- Phase: {state.phase if hasattr(state, 'phase') else 'unknown'}
+- Actions taken: {state.actions_taken if hasattr(state, 'actions_taken') else 'unknown'}
+
+TOP HYPOTHESES:
+{hypotheses_text}
+
+COLLECTED EVIDENCE SUMMARY:
+{ev_lines}
+
+Based on the above, what is the single most important next investigation step?
+Consider:
+1. What tool call would most efficiently resolve the top hypothesis?
+2. What evidence is still needed?
+3. Are there any transient patterns to check?
+
+Respond with a concise, actionable next step (e.g., "Get logs for service X", "Check metrics for Y pattern", "Re-run deploy rollback check", etc.).
+Be specific about which service and what pattern to look for. Return ONLY the next step description, no analysis or reasoning."""
+
+        return prompt
+
+    def _extract_next_step(self, response_text: str) -> str:
+        """Extract the next step from LLM response."""
+        # Clean up the response - take the first meaningful line
+        lines = [l.strip() for l in response_text.split('\n') if l.strip()]
+        if lines:
+            # Filter out any analysis/reasoning, just take the actionable step
+            step = lines[0]
+            # Remove common LLM preamble patterns
+            for prefix in ["Here's", "The next", "I recommend", "Based on", "Consider"]:
+                if step.lower().startswith(prefix.lower() + " "):
+                    # Find the actual step after the prefix
+                    rest = step[len(prefix)+1:].strip()
+                    if rest:
+                        return rest
+            return step
+        return "Continue investigation"
 
 
 def get_runtime_context(run_id: str) -> Optional[RuntimeContext]:

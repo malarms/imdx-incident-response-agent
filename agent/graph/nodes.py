@@ -6,7 +6,7 @@ from typing import Dict, Any, Optional, Set, List
 from datetime import datetime
 import uuid
 
-from ..core.runtime import RuntimeContext, create_runtime_context, get_runtime_context, remove_runtime_context
+from ..core.runtime import RuntimeContext, create_runtime_context, get_runtime_context, remove_runtime_context, LLMService
 from ..core.types import (
     AgentState, Phase, EvidenceRecord, Hypothesis, Diagnosis,
     RemediationDecision, ActionResult, VerificationResult, EscalationRecord,
@@ -81,6 +81,13 @@ def _extract_factual_observation(source_tool: str, service: str, data: Any) -> s
         return f"Runbook content (untrusted): {str(data)[:200]}"
 
     return f"{source_tool}: {str(data)[:200]}"
+
+
+def _initialize_llm_service(runtime: RuntimeContext) -> LLMService:
+    """Initialize the LLM service with configuration from runtime."""
+    from ..core.runtime import LLMService as LLMServiceCls
+    # Create LLM service - model from config, temperature 0.0 for deterministic investigation
+    return LLMServiceCls(runtime, model="claude-3-5-sonnet-20241022", temperature=0.0)
 
 
 def _create_evidence_from_result(
@@ -468,19 +475,12 @@ def investigate_node(state: AgentState, runtime: RuntimeContext) -> AgentState:
     if runtime.budget_guard is None:
         return _escalate(state, "BUDGET_GUARD_IS_NONE")
 
-def investigate_node(state: AgentState, runtime: RuntimeContext) -> AgentState:
-    """Investigate: ONE targeted tool call for the next hypothesis needing investigation."""
-    # Guard against None runtime
-    if runtime is None:
-        return _escalate(state, "RUNTIME_IS_NONE")
-    if runtime.evidence_store is None:
-        return _escalate(state, "EVIDENCE_STORE_IS_NONE")
-    if runtime.budget_guard is None:
-        return _escalate(state, "BUDGET_GUARD_IS_NONE")
-
-    # Budget check at entry - RuntimeContext.call_* methods handle budget internally
+    # Budget check at entry
     if runtime.budget_guard.tool_calls >= 25 or runtime.budget_guard.llm_calls >= 12:
         return _escalate(state, "BUDGET_EXHAUSTED")
+
+    # Initialize LLM service for analysis
+    llm_service = _initialize_llm_service(runtime)
 
     # Get current rankings
     rankings = RankingEngine.rank_all_hypotheses(state.hypotheses, runtime.evidence_store)
@@ -565,6 +565,41 @@ def investigate_node(state: AgentState, runtime: RuntimeContext) -> AgentState:
     steps = investigation_state[hyp_key]
 
     is_transient_candidate = h.service in getattr(state, '_transient_candidates', [])
+
+    # ===== LLM ANALYSIS: Analyze evidence and suggest next step =====
+    # Build evidence summary from collected evidence
+    evidence_parts = []
+    for ev in runtime.evidence_store.get_all_records():
+        if ev.trust_classification == "TRUSTED":
+            tool_name = ev.source_tool
+            service = ev.affected_service
+            desc = ev.description[:100]
+            evidence_parts.append(f"- {tool_name} {service}: {desc}")
+    
+    evidence_summary = "\n".join(evidence_parts[:10]) if evidence_parts else "No evidence collected yet"
+    
+    # Build hypotheses summary
+    hyp_lines = []
+    for hypothesis in state.hypotheses[:3]:
+        if not hypothesis.fault_type.startswith("DISCARDED"):
+            ev_count = len(hypothesis.evidence_for) if hypothesis.evidence_for else 0
+            hyp_lines.append(f"- {hypothesis.service}-{hypothesis.fault_type}: {hypothesis.description[:80]} (evidence: {ev_count})")
+    
+    hypotheses_summary = "\n".join(hyp_lines) if hyp_lines else "No hypotheses formed"
+    
+    # Call LLM to analyze and suggest next step (only if budget allows)
+    try:
+        next_step_suggestion = llm_service.analyze_and_suggest_next_step(
+            state, state.hypotheses, evidence_summary
+        )
+        print(f"  LLM Next Step Suggestion: {next_step_suggestion}")
+    except RuntimeError as e:
+        if "LLM_BUDGET_EXHAUSTED" in str(e):
+            print(f"  LLM budget exhausted, skipping analysis")
+            next_step_suggestion = None
+        else:
+            raise
+    # ===== END LLM ANALYSIS =====
 
     # Step 1: Get logs (highest priority)
     if not steps["logs"]:
@@ -681,10 +716,6 @@ def investigate_node(state: AgentState, runtime: RuntimeContext) -> AgentState:
     _sync_runtime_to_state(runtime, state)
     return state
 
-
-# =============================================================================
-# Node: CORRELATE - Evidence correlation
-# =============================================================================
 
 def correlate_node(state: AgentState, runtime: RuntimeContext) -> AgentState:
     """Correlate: final ranking before diagnosis."""
